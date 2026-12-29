@@ -29,7 +29,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
+	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/fileutil"
+	"github.com/prometheus/prometheus/tsdb/record"
 	"github.com/prometheus/prometheus/util/compression"
 )
 
@@ -573,4 +575,78 @@ func TestUnregisterMetrics(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, wl.Close())
 	}
+}
+
+// TestCorruptedCheckpoint verifies that a corruption found in a checkpoint is never used to
+// repair the WAL, and that Reset can be used to start over instead.
+func TestCorruptedCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	w, err := NewSize(promslog.NewNopLogger(), nil, dir, pageSize, compression.None)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, w.Close()) })
+
+	enc := record.Encoder{}
+	for i := range 6 {
+		require.NoError(t, w.Log(enc.Samples([]record.RefSample{{Ref: 1, T: int64(i)}}, nil)))
+		_, err := w.NextSegmentSync()
+		require.NoError(t, err)
+	}
+	_, err = Checkpoint(promslog.NewNopLogger(), w, 0, 2, func(chunks.HeadSeriesRef) bool { return true }, 0, false)
+	require.NoError(t, err)
+	require.NoError(t, w.Truncate(3))
+
+	cpDir, _, err := LastCheckpoint(dir)
+	require.NoError(t, err)
+	f, err := os.OpenFile(SegmentName(cpDir, 0), os.O_WRONLY, 0o666)
+	require.NoError(t, err)
+	_, err = f.WriteAt([]byte{42}, 1)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	sr, err := NewSegmentsReader(cpDir)
+	require.NoError(t, err)
+	r := NewReader(sr)
+	require.False(t, r.Next())
+	corruptionErr := r.Err()
+	require.NoError(t, sr.Close())
+	require.Error(t, corruptionErr)
+
+	require.ErrorIs(t, w.Repair(corruptionErr), corruptionErr)
+	first, last, err := Segments(dir)
+	require.NoError(t, err)
+	require.Equal(t, 3, first, "segments must not be touched")
+	require.Equal(t, 6, last, "segments must not be touched")
+
+	// Leave a temporary checkpoint behind, like an interrupted checkpoint creation does.
+	tmpDir := cpDir + CheckpointTempFileSuffix
+	require.NoError(t, os.Mkdir(tmpDir, 0o777))
+	require.NoError(t, os.WriteFile(SegmentName(tmpDir, 0), []byte("partial"), 0o666))
+
+	// Nothing logged before the reset must be left.
+	require.NoError(t, w.Log([]byte("before reset")))
+	require.NoError(t, w.Reset())
+
+	_, _, err = LastCheckpoint(dir)
+	require.ErrorIs(t, err, record.ErrNotFound)
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Equal(t, filepath.Base(SegmentName(dir, 0)), entries[0].Name())
+
+	// The WAL must be usable afterwards.
+	require.NoError(t, w.Log([]byte("after reset 1")))
+	_, err = w.NextSegmentSync()
+	require.NoError(t, err)
+	require.NoError(t, w.Log([]byte("after reset 2")))
+
+	sr, err = NewSegmentsReader(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sr.Close()) })
+	r = NewReader(sr)
+	var got []string
+	for r.Next() {
+		got = append(got, string(r.Record()))
+	}
+	require.NoError(t, r.Err())
+	require.Equal(t, []string{"after reset 1", "after reset 2"}, got)
 }

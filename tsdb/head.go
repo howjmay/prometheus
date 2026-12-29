@@ -527,6 +527,40 @@ func (h *Head) resetInMemoryState() error {
 	return nil
 }
 
+// discardAll deletes all the data in the head, both in memory and on disk. Init has
+// to be called again before the head can be used. It must only be called during
+// startup, before the head is accessed concurrently.
+func (h *Head) discardAll() error {
+	if err := h.resetInMemoryState(); err != nil {
+		return fmt.Errorf("reset in-memory state: %w", err)
+	}
+	h.numStaleSeries.Store(0)
+	h.metrics.chunks.Set(0)
+
+	if err := h.chunkDiskMapper.Reset(); err != nil {
+		return fmt.Errorf("delete head chunks: %w", err)
+	}
+	if err := DeleteChunkSnapshots(h.opts.ChunkDirRoot, math.MaxInt, math.MaxInt); err != nil {
+		return fmt.Errorf("delete chunk snapshots: %w", err)
+	}
+	if h.wbl != nil {
+		if err := h.wbl.Reset(); err != nil {
+			return fmt.Errorf("reset WBL: %w", err)
+		}
+	}
+	if h.wal != nil {
+		if err := os.Remove(filepath.Join(h.wal.Dir(), seriesStateFilename)); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("delete series state file: %w", err)
+		}
+		// This has to be last. Everything else depends on the WAL, so a partially
+		// completed deletion must be detected and repeated on the next start.
+		if err := h.wal.Reset(); err != nil {
+			return fmt.Errorf("reset WAL: %w", err)
+		}
+	}
+	return nil
+}
+
 func (h *Head) resetWLReplayResources() {
 	h.wlReplaySeriesPool = zeropool.Pool[[]record.RefSeries]{}
 	h.wlReplaySamplesPool = zeropool.Pool[[]record.RefSample]{}
@@ -1029,10 +1063,10 @@ func (h *Head) Init(minValidTime int64) error {
 			}
 		}()
 
-		// A corrupted checkpoint is a hard error for now and requires user
-		// intervention. There's likely little data that can be recovered anyway.
+		// Corruptions in a checkpoint can't be repaired. It's up to the caller to
+		// call discardAll and start over.
 		if err := h.loadWAL(wlog.NewReader(sr), syms, multiRef, mmappedChunks, oooMmappedChunks, lastMmapRef); err != nil {
-			return fmt.Errorf("backfill checkpoint: %w", err)
+			return &errLoadCheckpoint{err: err}
 		}
 		h.updateWALReplayStatusRead(startFrom)
 		startFrom++

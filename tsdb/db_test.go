@@ -4086,6 +4086,134 @@ func TestInOrderBlocksMaxTime_ExcludesSelectedSeriesBlocks(t *testing.T) {
 	require.False(t, ok, "selected-series block must be excluded from inOrderBlocksMaxTime")
 }
 
+// TestDBOpen_CorruptedCheckpoint verifies that Open recovers from a corrupted WAL checkpoint by
+// starting over with an empty head, while keeping the blocks, and that data appended afterwards
+// survives the following restarts.
+func TestDBOpen_CorruptedCheckpoint(t *testing.T) {
+	const minute = int64(60 * 1000)
+
+	for _, corruption := range []struct {
+		name    string
+		corrupt func(t *testing.T, cpDir string)
+	}{
+		{
+			name: "record with invalid checksum",
+			corrupt: func(t *testing.T, cpDir string) {
+				f, err := os.OpenFile(wlog.SegmentName(cpDir, 0), os.O_WRONLY, 0o666)
+				require.NoError(t, err)
+				// Leave the first record intact, which has the min valid time.
+				_, err = f.WriteAt([]byte{42}, 60)
+				require.NoError(t, err)
+				require.NoError(t, f.Close())
+			},
+		},
+		{
+			name: "record which can't be decoded",
+			corrupt: func(t *testing.T, cpDir string) {
+				require.NoError(t, os.RemoveAll(cpDir))
+				w, err := wlog.New(nil, nil, cpDir, compression.None)
+				require.NoError(t, err)
+				require.NoError(t, w.Log([]byte{byte(record.Series), 1, 2, 3}))
+				require.NoError(t, w.Close())
+			},
+		},
+	} {
+		for _, writeQueueSize := range []int{0, 1000} {
+			t.Run(fmt.Sprintf("%s,writeQueueSize=%d", corruption.name, writeQueueSize), func(t *testing.T) {
+				opts := DefaultOptions()
+				opts.WALSegmentSize = 32 * 1024
+				opts.OutOfOrderTimeWindow = 60 * minute
+				opts.HeadChunksWriteQueueSize = writeQueueSize
+				opts.EnableMemorySnapshotOnShutdown = true
+				opts.EnableFastStartup = true
+
+				series := make([]labels.Labels, 0, 50)
+				for i := range cap(series) {
+					series = append(series, labels.FromStrings("foo", "bar", "series", strconv.Itoa(i)))
+				}
+				matcher := labels.MustNewMatcher(labels.MatchEqual, "foo", "bar")
+				appendSamples := func(db *DB, mint, maxt int64) {
+					for ts := mint; ts <= maxt; ts += minute {
+						app := db.AppenderV2(t.Context())
+						for _, l := range series {
+							_, err := app.Append(0, l, 0, ts, float64(ts), nil, nil, storage.AOptions{})
+							require.NoError(t, err)
+						}
+						require.NoError(t, app.Commit())
+					}
+				}
+				queryAll := func(db *DB, mint, maxt int64) map[string][]chunks.Sample {
+					q, err := db.Querier(mint, maxt)
+					require.NoError(t, err)
+					return query(t, q, matcher)
+				}
+
+				// Create blocks, a checkpoint, WAL segments following the checkpoint, m-mapped
+				// chunks, a chunk snapshot, and a WBL.
+				db := newTestDB(t, withOpts(opts))
+				db.DisableCompactions()
+				appendSamples(db, 0, 400*minute)
+				require.NoError(t, db.Compact(t.Context()))
+				appendSamples(db, 380*minute+1, 385*minute+1) // Out of order.
+				require.NotEmpty(t, db.Blocks())
+				blocksMaxt := db.Blocks()[len(db.Blocks())-1].MaxTime()
+				inBlocks := queryAll(db, 0, blocksMaxt-1)
+				require.Len(t, inBlocks, len(series))
+				require.NotEmpty(t, queryAll(db, blocksMaxt, math.MaxInt64))
+				dir := db.Dir()
+				require.NoError(t, db.Close())
+
+				walDir := filepath.Join(dir, "wal")
+				cpDir, cpIdx, err := wlog.LastCheckpoint(walDir)
+				require.NoError(t, err)
+				_, last, err := wlog.Segments(walDir)
+				require.NoError(t, err)
+				require.Greater(t, last, cpIdx)
+				corruption.corrupt(t, cpDir)
+
+				// The head chunk snapshot supersedes a checkpoint, but it is not taken if
+				// Prometheus crashes. Replace it with one that is older than the checkpoint.
+				require.NoError(t, DeleteChunkSnapshots(dir, math.MaxInt, math.MaxInt))
+				require.NoError(t, os.Mkdir(filepath.Join(dir, chunkSnapshotDir(0, 0)), 0o777))
+
+				db = newTestDB(t, withDir(dir), withOpts(opts))
+				db.DisableCompactions()
+				require.Equal(t, 1.0, prom_testutil.ToFloat64(db.head.metrics.walCorruptionsTotal))
+				require.Zero(t, db.head.NumSeries())
+				require.Zero(t, prom_testutil.ToFloat64(db.head.metrics.chunks))
+				require.Equal(t, inBlocks, queryAll(db, math.MinInt64, math.MaxInt64), "only the data in blocks must be left")
+
+				_, _, err = wlog.LastCheckpoint(walDir)
+				require.ErrorIs(t, err, record.ErrNotFound)
+				for _, wlDir := range []string{walDir, filepath.Join(dir, wlog.WblDirName)} {
+					first, last, err := wlog.Segments(wlDir)
+					require.NoError(t, err)
+					require.Zero(t, first)
+					require.Zero(t, last)
+				}
+				headChunkFiles, err := os.ReadDir(mmappedChunksDir(dir))
+				require.NoError(t, err)
+				require.Empty(t, headChunkFiles)
+				_, _, _, err = LastChunkSnapshot(dir)
+				require.ErrorIs(t, err, record.ErrNotFound)
+
+				// Everything appended from now on must survive further restarts. Append enough
+				// samples for some chunks to be m-mapped.
+				appendSamples(db, 401*minute, 700*minute)
+				appendSamples(db, 690*minute+1, 695*minute+1) // Out of order.
+				want := queryAll(db, math.MinInt64, math.MaxInt64)
+				for range 2 {
+					require.NoError(t, db.Close())
+					db = newTestDB(t, withDir(dir), withOpts(opts))
+					db.DisableCompactions()
+					require.Zero(t, prom_testutil.ToFloat64(db.head.metrics.walCorruptionsTotal))
+					require.Equal(t, want, queryAll(db, math.MinInt64, math.MaxInt64))
+				}
+			})
+		}
+	}
+}
+
 // TestDBOpen_MinValidTime pins down the max() in open() between the min valid time computed
 // from on-disk blocks (inOrderBlocksMaxTime) and the one persisted in the WAL's checkpoint
 // (wlog.ReadMinValidTime): whichever of the two is higher must win, a missing record must fall

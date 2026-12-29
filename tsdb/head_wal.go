@@ -1203,6 +1203,19 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 	return nil
 }
 
+// errLoadCheckpoint is returned if replaying the last WAL checkpoint failed.
+type errLoadCheckpoint struct {
+	err error
+}
+
+func (e errLoadCheckpoint) Error() string {
+	return "backfill checkpoint: " + e.err.Error()
+}
+
+func (e errLoadCheckpoint) Unwrap() error {
+	return e.err
+}
+
 type errLoadWbl struct {
 	err error
 }

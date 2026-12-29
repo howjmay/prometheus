@@ -397,6 +397,9 @@ Loop:
 
 // Repair attempts to repair the WAL based on the error.
 // It discards all data after the corruption.
+//
+// Corruptions of a checkpoint cannot be repaired. The segment number they carry is
+// that of a segment within the checkpoint, so it must not be applied to the WAL.
 func (w *WL) Repair(origErr error) error {
 	// We could probably have a mode that only discards torn records right around
 	// the corruption to preserve as data much as possible.
@@ -409,6 +412,9 @@ func (w *WL) Repair(origErr error) error {
 	}
 	if cerr.Segment < 0 {
 		return errors.New("corruption error does not specify position")
+	}
+	if cerr.Dir != "" && filepath.Clean(cerr.Dir) != filepath.Clean(w.Dir()) {
+		return fmt.Errorf("corruption is outside of %s: %w", w.Dir(), origErr)
 	}
 	w.logger.Warn("Starting corruption repair",
 		"segment", cerr.Segment, "offset", cerr.Offset)
@@ -817,6 +823,63 @@ func (w *WL) Truncate(i int) (err error) {
 		}
 	}
 	return nil
+}
+
+// Reset deletes all segments and checkpoints, and starts over with an empty
+// segment 0.
+func (w *WL) Reset() error {
+	w.mtx.Lock()
+	defer w.mtx.Unlock()
+
+	if w.closed {
+		return errors.New("wlog is closed")
+	}
+
+	// The active segment is deleted too. Close it first, as open files cannot be
+	// deleted on Windows.
+	if err := w.segment.Close(); err != nil {
+		return fmt.Errorf("close active segment: %w", err)
+	}
+	segs, err := listSegments(w.Dir())
+	if err != nil {
+		return fmt.Errorf("list segments: %w", err)
+	}
+	for _, s := range segs {
+		if err := os.Remove(filepath.Join(w.Dir(), s.name)); err != nil {
+			return fmt.Errorf("delete segment %d: %w", s.index, err)
+		}
+	}
+
+	// Delete checkpoints only after the segments, and the latest one last. Segments
+	// can't be replayed without the checkpoint that precedes them, so as long as any
+	// segment is left after an interruption, the latest checkpoint has to be as well.
+	cps, err := listCheckpoints(w.Dir())
+	if err != nil {
+		return fmt.Errorf("list checkpoints: %w", err)
+	}
+	for _, cp := range cps {
+		// Rename first, so that an interruption can't leave a partial checkpoint. The
+		// temporary directory may exist already, if creating the checkpoint was
+		// interrupted before.
+		dir := filepath.Join(w.Dir(), cp.name)
+		tmpDir := dir + CheckpointTempFileSuffix
+		if err := os.RemoveAll(tmpDir); err != nil {
+			return fmt.Errorf("delete temporary checkpoint %d: %w", cp.index, err)
+		}
+		if err := fileutil.Rename(dir, tmpDir); err != nil {
+			return fmt.Errorf("rename checkpoint %d: %w", cp.index, err)
+		}
+		if err := os.RemoveAll(tmpDir); err != nil {
+			return fmt.Errorf("delete checkpoint %d: %w", cp.index, err)
+		}
+	}
+
+	w.page = &page{}
+	segment, err := CreateSegment(w.Dir(), 0)
+	if err != nil {
+		return err
+	}
+	return w.setSegment(segment)
 }
 
 func (w *WL) fsync(f *Segment) error {

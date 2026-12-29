@@ -1252,6 +1252,18 @@ func open(dir string, l *slog.Logger, r prometheus.Registerer, opts *Options, rn
 				return nil, fmt.Errorf("repair corrupted WBL: %w", err)
 			}
 			db.logger.Info("Successfully repaired WBL")
+		} else if isCheckpointCorruption(initErr) {
+			// The checkpoint has the series records which the WAL segments following it
+			// refer to, so they can't be replayed properly without it. Start over with an
+			// empty head rather than with an unknown subset of the data.
+			db.logger.Error("Encountered corrupted WAL checkpoint, discarding all data in the head that is not in a block yet", "err", initErr)
+			if err := db.head.discardAll(); err != nil {
+				return nil, fmt.Errorf("discard head after WAL checkpoint corruption: %w", err)
+			}
+			if err := db.head.Init(minValidTime); err != nil {
+				return nil, fmt.Errorf("initialize head after WAL checkpoint corruption: %w", err)
+			}
+			db.logger.Info("Successfully recovered from WAL checkpoint corruption with an empty head")
 		} else {
 			db.logger.Warn("Encountered WAL read error, attempting repair", "err", initErr)
 			if err := wal.Repair(initErr); err != nil {
@@ -1273,6 +1285,16 @@ func open(dir string, l *slog.Logger, r prometheus.Registerer, opts *Options, rn
 	go db.run(ctx)
 
 	return db, nil
+}
+
+// isCheckpointCorruption returns whether err was caused by a corrupted WAL checkpoint,
+// as opposed to a corrupted WAL segment, or any other failure to replay a checkpoint.
+func isCheckpointCorruption(err error) bool {
+	if _, ok := errors.AsType[*errLoadCheckpoint](err); !ok {
+		return false
+	}
+	_, ok := errors.AsType[*wlog.WLCorruptionErr](err)
+	return ok
 }
 
 // StartTime implements the Storage interface.

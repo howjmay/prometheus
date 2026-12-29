@@ -20,6 +20,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -985,6 +986,73 @@ func Test_validateOptions(t *testing.T) {
 		})
 		require.Equal(t, int64(2*time.Hour/time.Millisecond), opts.MaxWALTime)
 	})
+}
+
+// TestOpen_CorruptedCheckpoint verifies that Open recovers from a corrupted WAL checkpoint by
+// starting over with an empty WAL, and that data appended afterwards survives the next restart.
+func TestOpen_CorruptedCheckpoint(t *testing.T) {
+	const numSeries = 8
+
+	s := createTestAgentDB(t, nil, DefaultOptions())
+	appendSeries := func(s *DB, lName string) {
+		app := s.AppenderV2(t.Context())
+		for _, l := range labelsForTest(lName, numSeries) {
+			_, err := app.Append(0, labels.New(l...), 0, 1000, 1, nil, nil, storage.AOptions{})
+			require.NoError(t, err)
+		}
+		require.NoError(t, app.Commit())
+	}
+	for i := range 6 {
+		appendSeries(s, fmt.Sprintf("%s_%d", t.Name(), i))
+		_, err := s.wal.NextSegmentSync()
+		require.NoError(t, err)
+	}
+	require.NoError(t, s.truncate(0))
+
+	walDir := s.wal.Dir()
+	storageDir := filepath.Dir(walDir)
+	require.NoError(t, s.Close())
+
+	cpDir, cpIdx, err := wlog.LastCheckpoint(walDir)
+	require.NoError(t, err)
+	require.Positive(t, cpIdx)
+	fi, err := os.Stat(wlog.SegmentName(cpDir, 0))
+	require.NoError(t, err)
+	f, err := os.OpenFile(wlog.SegmentName(cpDir, 0), os.O_RDWR, 0o666)
+	require.NoError(t, err)
+	// Corrupt the end of the checkpoint, so that some of its series are replayed.
+	b := make([]byte, 1)
+	_, err = f.ReadAt(b, fi.Size()-1)
+	require.NoError(t, err)
+	_, err = f.WriteAt([]byte{^b[0]}, fi.Size()-1)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	requireActiveSeries := func(reg prometheus.Gatherer, want int) {
+		t.Helper()
+		m := gatherFamily(t, reg, "prometheus_agent_active_series")
+		require.Equal(t, float64(want), m.Metric[0].Gauge.GetValue())
+	}
+
+	reg := prometheus.NewRegistry()
+	s, err = Open(s.logger, reg, nil, storageDir, s.opts)
+	require.NoError(t, err)
+	requireActiveSeries(reg, 0)
+	_, _, err = wlog.LastCheckpoint(walDir)
+	require.ErrorIs(t, err, record.ErrNotFound)
+	first, last, err := wlog.Segments(walDir)
+	require.NoError(t, err)
+	require.Zero(t, first)
+	require.Zero(t, last)
+	appendSeries(s, t.Name())
+	requireActiveSeries(reg, numSeries)
+	require.NoError(t, s.Close())
+
+	reg = prometheus.NewRegistry()
+	s, err = Open(s.logger, reg, nil, storageDir, s.opts)
+	require.NoError(t, err)
+	requireActiveSeries(reg, numSeries)
+	require.NoError(t, s.Close())
 }
 
 func startTime() (int64, error) {

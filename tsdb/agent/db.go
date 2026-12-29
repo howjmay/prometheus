@@ -369,11 +369,21 @@ func Open(l *slog.Logger, reg prometheus.Registerer, rs *remote.Storage, dir str
 	}
 
 	if err := db.replayWAL(); err != nil {
-		db.logger.Warn("encountered WAL read error, attempting repair", "err", err)
-		if err := w.Repair(err); err != nil {
-			return nil, fmt.Errorf("repair corrupted WAL: %w", err)
+		if isCheckpointCorruption(err) {
+			// The checkpoint has the series records which the WAL segments following it
+			// refer to, so they can't be used without it.
+			db.logger.Error("encountered corrupted WAL checkpoint, discarding the WAL", "err", err)
+			if err := db.discardAll(); err != nil {
+				return nil, fmt.Errorf("discard WAL after checkpoint corruption: %w", err)
+			}
+			db.logger.Info("successfully recovered from WAL checkpoint corruption with an empty WAL")
+		} else {
+			db.logger.Warn("encountered WAL read error, attempting repair", "err", err)
+			if err := w.Repair(err); err != nil {
+				return nil, fmt.Errorf("repair corrupted WAL: %w", err)
+			}
+			db.logger.Info("successfully repaired WAL")
 		}
-		db.logger.Info("successfully repaired WAL")
 	}
 
 	go db.run()
@@ -444,10 +454,10 @@ func (db *DB) replayWAL() error {
 			}
 		}()
 
-		// A corrupted checkpoint is a hard error for now and requires user
-		// intervention. There's likely little data that can be recovered anyway.
+		// Corruptions in a checkpoint can't be repaired. It's up to the caller to
+		// call discardAll and start over.
 		if err := db.loadWAL(wlog.NewReader(sr), duplicateRefToValidRef, startFrom); err != nil {
-			return fmt.Errorf("backfill checkpoint: %w", err)
+			return &errLoadCheckpoint{err: err}
 		}
 		startFrom++
 		db.logger.Info("WAL checkpoint loaded")
@@ -481,6 +491,38 @@ func (db *DB) replayWAL() error {
 	db.metrics.walTotalReplayDuration.Set(walReplayDuration.Seconds())
 
 	return nil
+}
+
+// errLoadCheckpoint is returned if replaying the last WAL checkpoint failed.
+type errLoadCheckpoint struct {
+	err error
+}
+
+func (e errLoadCheckpoint) Error() string {
+	return "backfill checkpoint: " + e.err.Error()
+}
+
+func (e errLoadCheckpoint) Unwrap() error {
+	return e.err
+}
+
+// isCheckpointCorruption returns whether err was caused by a corrupted WAL checkpoint,
+// as opposed to a corrupted WAL segment, or any other failure to replay a checkpoint.
+func isCheckpointCorruption(err error) bool {
+	if _, ok := errors.AsType[*errLoadCheckpoint](err); !ok {
+		return false
+	}
+	_, ok := errors.AsType[*wlog.WLCorruptionErr](err)
+	return ok
+}
+
+// discardAll drops all the series that were replayed so far and deletes the WAL. It
+// must only be called during startup, before the DB is accessed concurrently.
+func (db *DB) discardAll() error {
+	db.series = newStripeSeries(db.opts.StripeSize)
+	db.deleted = make(map[chunks.HeadSeriesRef]deletedRefMeta)
+	db.metrics.numActiveSeries.Set(0)
+	return db.wal.Reset()
 }
 
 func (db *DB) resetWALReplayResources() {

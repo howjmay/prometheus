@@ -238,6 +238,14 @@ func (c *chunkWriteQueue) stop() {
 	c.workerWg.Wait()
 }
 
+// restart waits until all the queued jobs are processed, and then resumes with an empty queue.
+// It must not be called concurrently with addJob.
+func (c *chunkWriteQueue) restart() {
+	c.stop()
+	c.jobs = newWriteJobQueue(c.jobs.maxSize, c.jobs.segmentSize)
+	c.start()
+}
+
 func (c *chunkWriteQueue) queueIsEmpty() bool {
 	return c.queueSize() == 0
 }

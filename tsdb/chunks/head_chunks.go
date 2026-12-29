@@ -1008,6 +1008,51 @@ func (cdm *ChunkDiskMapper) Truncate(fileNo uint32) error {
 	return errors.Join(errs...)
 }
 
+// Reset deletes all the head chunk files, including the one that is being written to.
+// It must not be called while any chunk is being read.
+//
+// The file sequence is not reset, so that references to the deleted chunks can never
+// be mistaken for references to chunks written later.
+func (cdm *ChunkDiskMapper) Reset() error {
+	// Holding evtlPosMtx blocks WriteChunk().
+	cdm.evtlPosMtx.Lock()
+	defer cdm.evtlPosMtx.Unlock()
+
+	if cdm.writeQueue != nil {
+		cdm.writeQueue.restart()
+	}
+
+	cdm.writePathMtx.Lock()
+	defer cdm.writePathMtx.Unlock()
+
+	if cdm.closed {
+		return ErrChunkDiskMapperClosed
+	}
+
+	var errs []error
+	if cdm.curFile != nil {
+		// No need to flush the write buffer. It is reset when cutting the next file.
+		errs = append(errs, cdm.curFile.Close())
+	}
+
+	cdm.readPathMtx.Lock()
+	cdm.curFile = nil
+	cdm.curFileSequence = 0
+	cdm.curFileOffset.Store(0)
+	cdm.curFileMaxt = 0
+	cdm.chunkBuffer.clear()
+	files := make([]int, 0, len(cdm.mmappedChunkFiles))
+	for seq := range cdm.mmappedChunkFiles {
+		files = append(files, seq)
+	}
+	cdm.readPathMtx.Unlock()
+
+	cdm.evtlPos.cutFileOnNextChunk()
+
+	_, err := cdm.deleteFiles(files)
+	return errors.Join(append(errs, err)...)
+}
+
 // deleteFiles deletes the given file sequences in order of the sequence.
 // In case of an error, it returns the sorted file sequences that were not deleted from the _disk_.
 func (cdm *ChunkDiskMapper) deleteFiles(removedFiles []int) ([]int, error) {

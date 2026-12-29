@@ -659,6 +659,61 @@ func TestHeadReadWriter_ReadRepairOnEmptyLastFile(t *testing.T) {
 	require.True(t, reader.closed)
 }
 
+// TestChunkDiskMapper_Reset verifies that Reset deletes all the chunks, no matter whether they
+// are in a completed file, in the current file, in the write buffer or in the write queue, and
+// that the mapper is usable afterwards without ever reusing a reference.
+func TestChunkDiskMapper_Reset(t *testing.T) {
+	dir := t.TempDir()
+	hrw := createChunkDiskMapper(t, dir)
+	t.Cleanup(func() { require.NoError(t, hrw.Close()) })
+
+	iterate := func(hrw *ChunkDiskMapper) (refs []ChunkDiskMapperRef) {
+		require.NoError(t, hrw.IterateAllChunks(func(_ HeadSeriesRef, ref ChunkDiskMapperRef, _, _ int64, _ uint16, _ chunkenc.Encoding, _ bool) error {
+			refs = append(refs, ref)
+			return nil
+		}))
+		return refs
+	}
+
+	// Resetting an empty mapper is a noop.
+	require.NoError(t, hrw.Reset())
+
+	var lastRef ChunkDiskMapperRef
+	for range 2 {
+		_, completedRef, _, _, _, _ := createChunk(t, 0, hrw)
+		require.True(t, completedRef.GreaterThan(lastRef))
+		hrw.CutNewFile()
+		_, _, _, _, _, _ = createChunk(t, 1, hrw)
+		for i := range 10 {
+			// Don't wait for the chunk to be written.
+			lastRef = hrw.WriteChunk(HeadSeriesRef(i+1), 2000, 3000, randomChunk(t), false, nil)
+		}
+
+		require.NoError(t, hrw.Reset())
+
+		files, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		require.Empty(t, files)
+		require.Empty(t, iterate(hrw))
+		for _, ref := range []ChunkDiskMapperRef{completedRef, lastRef} {
+			_, err = hrw.Chunk(ref)
+			require.Error(t, err)
+		}
+	}
+
+	_, newRef, _, _, newChunk, _ := createChunk(t, 3, hrw)
+	require.True(t, newRef.GreaterThan(lastRef))
+	got, err := hrw.Chunk(newRef)
+	require.NoError(t, err)
+	require.Equal(t, newChunk.Bytes(), got.Bytes())
+
+	// Only the new chunk must be there after a restart.
+	require.NoError(t, hrw.Close())
+	require.ErrorIs(t, hrw.Reset(), ErrChunkDiskMapperClosed)
+	hrw = createChunkDiskMapper(t, dir)
+	require.Equal(t, []ChunkDiskMapperRef{newRef}, iterate(hrw))
+}
+
 type repairReader struct {
 	closed bool
 }
