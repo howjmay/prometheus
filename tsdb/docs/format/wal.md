@@ -118,6 +118,29 @@ and specify an interval for which samples of a series got deleted.
 └─────────────────────────────────────────────────────┘
 ```
 
+#### M-map marker records
+
+M-map marker records are only written to the write-behind log (WBL) of out-of-order
+samples. They encode a list of pairs `(series_id, mmap_ref)`, which tell that all the
+samples of the series that precede the record are in memory-mapped chunks, the last of
+which has the reference `mmap_ref`. See [Head Chunks on Disk Format](head_chunks.md)
+for the references.
+
+A `series_id` of 0 does not refer to a series. It tells that all out-of-order chunks with
+a reference up to and including `mmap_ref` were compacted into blocks, and have to be
+ignored if they are still on disk. If there are several such pairs, the last one applies.
+
+```
+┌──────────────────────────────────┐
+│ type = 5 <1b>                    │
+├──────────────────────────────────┤
+│ ┌────────────────┬─────────────┐ │
+│ │ series_id <8b> │ mmap_ref<8b>│ │
+│ └────────────────┴─────────────┘ │
+│              . . .               │
+└──────────────────────────────────┘
+```
+
 #### Exemplar records
 
 Exemplar records encode exemplars as a list of triples `(series_id, timestamp, value)`

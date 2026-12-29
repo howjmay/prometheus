@@ -16,6 +16,7 @@ package tsdb
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -31,6 +32,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -2359,13 +2361,11 @@ func testDiskFillingUpAfterDisablingOOO(t *testing.T, scenario sampleTypeScenari
 	})
 	checkMmapFileContents(nil, []string{"000001", "000002", "000003"})
 
-	// Verify that WBL is empty.
+	// Verify that WBL has no samples.
 	files, err := os.ReadDir(db.head.wbl.Dir())
 	require.NoError(t, err)
-	require.Len(t, files, 1) // Last empty file after compaction.
-	finfo, err := files[0].Info()
-	require.NoError(t, err)
-	require.Equal(t, int64(0), finfo.Size())
+	require.Len(t, files, 1) // Last file after compaction.
+	requireOnlyWBLCompactionMarker(t, db)
 }
 
 func TestQueryHistogramFromBlocksWithCompaction(t *testing.T) {
@@ -4183,6 +4183,126 @@ func TestDBOpen_MinValidTime(t *testing.T) {
 			}
 		})
 	}
+}
+
+// requireOnlyWBLCompactionMarker verifies that the WBL has no samples, but only the marker
+// which tells up to which reference the OOO m-map chunks were compacted.
+func requireOnlyWBLCompactionMarker(t *testing.T, db *DB) {
+	t.Helper()
+
+	sr, err := wlog.NewSegmentsReader(db.head.wbl.Dir())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, sr.Close()) }()
+
+	var (
+		dec     = record.NewDecoder(labels.NewSymbolTable(), promslog.NewNopLogger())
+		r       = wlog.NewReader(sr)
+		markers []record.RefMmapMarker
+	)
+	for r.Next() {
+		require.Equal(t, record.MmapMarkers, dec.Type(r.Record()))
+		markers, err = dec.MmapMarkers(r.Record(), markers)
+		require.NoError(t, err)
+	}
+	require.NoError(t, r.Err())
+	require.Equal(t, []record.RefMmapMarker{{
+		Ref:     wblCompactionMarkerRef,
+		MmapRef: chunks.ChunkDiskMapperRef(db.head.minOOOMmapRef.Load()),
+	}}, markers)
+}
+
+// TestOOOCompactedChunksNotRestoredAfterRestart verifies that OOO m-map chunks which were
+// compacted into blocks, but are still on disk, don't get back into the head with a restart,
+// unlike OOO chunks which were not compacted yet.
+func TestOOOCompactedChunksNotRestoredAfterRestart(t *testing.T) {
+	const minute = int64(60 * 1000)
+
+	opts := DefaultOptions()
+	opts.OutOfOrderTimeWindow = 300 * minute
+	opts.OutOfOrderCapMax = 4
+	lbls := labels.FromStrings("foo", "bar")
+	matcher := labels.MustNewMatcher(labels.MatchEqual, "foo", "bar")
+
+	db := newTestDB(t, withOpts(opts))
+	db.DisableCompactions()
+	var want []chunks.Sample
+	appendRange := func(from, to int64) {
+		app := db.AppenderV2(t.Context())
+		for m := from; m <= to; m++ {
+			_, err := app.Append(0, lbls, 0, m*minute, float64(m), nil, nil, storage.AOptions{})
+			require.NoError(t, err)
+			want = append(want, sample{0, m * minute, float64(m), nil, nil})
+		}
+		require.NoError(t, app.Commit())
+	}
+	oooChunkCount := func() int {
+		ms := db.head.series.getByHash(lbls.Hash(), lbls)
+		require.NotNil(t, ms)
+		ms.Lock()
+		defer ms.Unlock()
+		if ms.ooo == nil {
+			return 0
+		}
+		return len(ms.ooo.oooMmappedChunks)
+	}
+	restart := func() {
+		dir := db.Dir()
+		require.NoError(t, db.Close())
+		db = newTestDB(t, withDir(dir), withOpts(opts))
+		db.DisableCompactions()
+	}
+	verifySamples := func() {
+		slices.SortFunc(want, func(a, b chunks.Sample) int { return cmp.Compare(a.T(), b.T()) })
+		q, err := db.Querier(math.MinInt64, math.MaxInt64)
+		require.NoError(t, err)
+		require.Equal(t, map[string][]chunks.Sample{lbls.String(): want}, query(t, q, matcher))
+	}
+
+	// The in-order chunks keep the head chunks file from being deleted.
+	appendRange(300, 550)
+	appendRange(260, 270)
+	require.NoError(t, db.CompactOOOHead(t.Context()))
+	require.Zero(t, oooChunkCount())
+	files, err := os.ReadDir(mmappedChunksDir(db.Dir()))
+	require.NoError(t, err)
+	require.NotEmpty(t, files)
+
+	// The marker has to be kept for as long as the chunks are, over any number of restarts
+	// and compactions.
+	for range 2 {
+		restart()
+		require.Zero(t, oooChunkCount())
+		verifySamples()
+		require.NoError(t, db.CompactOOOHead(t.Context()))
+	}
+
+	// Chunks which were not compacted must be restored.
+	appendRange(280, 290)
+	uncompacted := oooChunkCount()
+	require.Positive(t, uncompacted)
+	restart()
+	require.Equal(t, uncompacted, oooChunkCount())
+	verifySamples()
+
+	// If the head chunks are lost, references start over. The marker must not be applied to
+	// the new chunks then.
+	require.NoError(t, db.CompactOOOHead(t.Context()))
+	dir := db.Dir()
+	require.NoError(t, db.Close())
+	require.NoError(t, os.RemoveAll(mmappedChunksDir(dir)))
+	db = newTestDB(t, withDir(dir), withOpts(opts))
+	db.DisableCompactions()
+	require.Zero(t, db.head.minOOOMmapRef.Load())
+	appendRange(271, 279)
+	uncompacted = oooChunkCount()
+	require.Positive(t, uncompacted)
+	for range 2 {
+		restart()
+		require.Equal(t, uncompacted, oooChunkCount())
+		verifySamples()
+	}
+	require.NoError(t, db.CompactOOOHead(t.Context()))
+	verifySamples()
 }
 
 // TestCompactSelectedSeries_LateAppendDuringCompactionSurvivesRestart

@@ -3945,11 +3945,9 @@ func testOOOCompactionAppenderV2(t *testing.T, scenario sampleTypeScenario, addE
 	require.NoError(t, err)
 	require.Len(t, files, 1)
 	require.Equal(t, "00000001", files[0].Name())
-	f, err = files[0].Info()
-	require.NoError(t, err)
 
 	if !addExtraSamples {
-		require.Equal(t, int64(0), f.Size())
+		requireOnlyWBLCompactionMarker(t, db)
 		// OOO stuff should not be present in the Head now.
 		checkEmptyOOOChunk(series1)
 		checkEmptyOOOChunk(series2)
@@ -6077,9 +6075,7 @@ func TestOOOHistogramCompactionWithCounterResets_AppendV2(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, files, 1)
 		require.Equal(t, "00000001", files[0].Name())
-		f, err = files[0].Info()
-		require.NoError(t, err)
-		require.Equal(t, int64(0), f.Size())
+		requireOnlyWBLCompactionMarker(t, db)
 
 		// OOO stuff should not be present in the Head now.
 		checkEmptyOOOChunk(series1)
@@ -6365,9 +6361,7 @@ func testOOOCompactionFailureAppendV2(t *testing.T, scenario sampleTypeScenario)
 	require.NoError(t, err)
 	require.Len(t, files, 1)
 	require.Equal(t, "00000007", files[0].Name())
-	f, err := files[0].Info()
-	require.NoError(t, err)
-	require.Equal(t, int64(0), f.Size())
+	requireOnlyWBLCompactionMarker(t, db)
 
 	verifySamples := func(block *Block, fromMins, toMins int64) {
 		series1Samples := make([]chunks.Sample, 0, toMins-fromMins+1)
@@ -6741,10 +6735,8 @@ func testOutOfOrderRuntimeConfigAppendV2(t *testing.T, scenario sampleTypeScenar
 		require.NoError(t, db.compactOOOHead(ctx))
 		require.NotEmpty(t, db.Blocks())
 
-		// WBL is empty.
-		size, err = db.head.wbl.Size()
-		require.NoError(t, err)
-		require.Equal(t, int64(0), size)
+		// WBL has no samples.
+		requireOnlyWBLCompactionMarker(t, db)
 	}
 
 	t.Run("increase time window", func(t *testing.T) {

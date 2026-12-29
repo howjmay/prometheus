@@ -932,6 +932,11 @@ func (wp *walSubsetProcessor) processWALSamples(h *Head, mmappedChunks, oooMmapp
 	return missingSeries, unknownSampleRefs, unknownHistogramRefs, mmapOverlappingChunks
 }
 
+// wblCompactionMarkerRef is the series reference of the m-map markers in the WBL which are
+// not about a series, but about all the OOO m-map chunks up to the given reference having
+// been compacted. No series ever has this reference.
+const wblCompactionMarkerRef = chunks.HeadSeriesRef(0)
+
 func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[chunks.HeadSeriesRef]chunks.HeadSeriesRef, lastMmapRef chunks.ChunkDiskMapperRef) (err error) {
 	// Track number of missing series records that were referenced by other records.
 	unknownSeriesRefs := &seriesRefSet{refs: make(map[chunks.HeadSeriesRef]struct{}), mtx: sync.Mutex{}}
@@ -1080,6 +1085,21 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 		case []record.RefMmapMarker:
 			markers := v
 			for _, rm := range markers {
+				if rm.Ref == wblCompactionMarkerRef {
+					// The chunks were loaded already. Init garbage collects them based
+					// on minOOOMmapRef once the replay is done.
+					//
+					// If the marker is ahead of all the chunks on disk, the chunks it was
+					// about are gone, and their references may be used again. In that case
+					// it must not be applied to any chunk, neither now nor later.
+					h.staleWBLCompactionMarker = rm.MmapRef.GreaterThan(lastMmapRef)
+					if h.staleWBLCompactionMarker {
+						rm.MmapRef = 0
+					}
+					h.minOOOMmapRef.Store(uint64(rm.MmapRef))
+					continue
+				}
+
 				seq, off := rm.MmapRef.Unpack()
 				if seq > lastSeq || (seq == lastSeq && off > lastOff) {
 					// This m-map chunk from markers was not present during

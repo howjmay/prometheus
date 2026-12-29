@@ -88,6 +88,9 @@ type Head struct {
 	// All the ooo m-map chunks should be after this. This is used to truncate old ooo m-map chunks.
 	// This should be typecasted to chunks.ChunkDiskMapperRef after loading.
 	minOOOMmapRef atomic.Uint64
+	// Whether replaying the WBL ended with a compaction marker that doesn't apply to
+	// the m-map chunks on disk. See loadWBL.
+	staleWBLCompactionMarker bool
 
 	metrics         *headMetrics
 	opts            *HeadOptions
@@ -1917,6 +1920,13 @@ func (h *Head) truncateOOO(lastWBLFile int, newMinOOOMmapRef chunks.ChunkDiskMap
 		return nil
 	}
 
+	// Write the marker even if minOOOMmapRef didn't change, because the previous
+	// marker is about to be truncated.
+	if h.minOOOMmapRef.Load() != 0 {
+		if err := h.logWBLCompactionMarker(); err != nil {
+			return fmt.Errorf("log WBL compaction marker: %w", err)
+		}
+	}
 	if err := h.wbl.Truncate(lastWBLFile); err != nil {
 		return err
 	}
@@ -1925,6 +1935,18 @@ func (h *Head) truncateOOO(lastWBLFile int, newMinOOOMmapRef chunks.ChunkDiskMap
 	// No reference that the replay made is still necessary.
 	h.releaseWBLPinnedSeriesRefs()
 	return nil
+}
+
+// logWBLCompactionMarker persists minOOOMmapRef in the WBL. The OOO m-map chunks up to
+// that reference are in blocks already, but they stay on disk for as long as anything else
+// in the same head chunks file is needed. With the marker, a restart does not bring them
+// back into the head, where they would for example undo any deletion from the blocks.
+func (h *Head) logWBLCompactionMarker() error {
+	var enc record.Encoder
+	return h.wbl.Log(enc.MmapMarkers([]record.RefMmapMarker{{
+		Ref:     wblCompactionMarkerRef,
+		MmapRef: chunks.ChunkDiskMapperRef(h.minOOOMmapRef.Load()),
+	}}, nil))
 }
 
 // truncateSeriesAndChunkDiskMapper is a helper function for truncateMemory and truncateOOO.

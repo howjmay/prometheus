@@ -1261,6 +1261,14 @@ func open(dir string, l *slog.Logger, r prometheus.Registerer, opts *Options, rn
 		}
 	}
 
+	if db.head.staleWBLCompactionMarker {
+		// Supersede the marker, so that later replays don't apply it to new chunks.
+		if err := db.head.logWBLCompactionMarker(); err != nil {
+			return nil, fmt.Errorf("log WBL compaction marker: %w", err)
+		}
+		db.head.staleWBLCompactionMarker = false
+	}
+
 	if db.head.MinOOOTime() != int64(math.MaxInt64) {
 		// Some OOO data was replayed from the disk that needs compaction and cleanup.
 		db.oooWasEnabled.Store(true)

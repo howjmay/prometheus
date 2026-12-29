@@ -112,14 +112,16 @@ func TestOOOSamplesAfterChunkFileSequenceReset(t *testing.T) {
 			// Close is safe to repeat when the registered cleanup runs.
 			require.NoError(t, db.Close())
 
-			// Second run: a restart forgets what was compacted, but keeps the chunk
-			// files, and has no active chunk file until the next chunk is written.
+			// Second run: a restart remembers what was compacted, and keeps the chunk
+			// files, but has no active chunk file until the next chunk is written.
 			db = openDB()
 
-			// The reloaded OOO chunk is compacted again, and head truncation then
-			// finds nothing it needs to keep, so it deletes every chunk file.
-			require.NoError(t, db.CompactOOOHead(t.Context()))
+			// Head truncation finds nothing it needs to keep, so it deletes every
+			// chunk file.
+			h := db.Head()
+			require.NoError(t, db.CompactHead(tsdb.NewRangeHead(h, h.MinTime(), h.MaxTime())))
 			require.Empty(t, chunkFiles(), "expected all chunk files to be deleted")
+			appendMinutes(db, 151) // In-order, for the head GC below.
 
 			// Appending enough OOO samples to fill a chunk m-maps it into a new
 			// chunk file. Compacting the in-order head or the OOO head afterwards
@@ -130,7 +132,6 @@ func TestOOOSamplesAfterChunkFileSequenceReset(t *testing.T) {
 			require.Equal(t, wantMinutes, queryMinutes(db), "after appending")
 
 			if tc.headGCFirst {
-				h := db.Head()
 				require.NoError(t, db.CompactHead(tsdb.NewRangeHead(h, h.MinTime(), h.MaxTime())))
 			}
 			require.NoError(t, db.CompactOOOHead(t.Context()))
