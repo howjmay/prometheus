@@ -2845,6 +2845,18 @@ func (db *DB) Delete(ctx context.Context, mint, maxt int64, ms ...*labels.Matche
 	db.cmtx.Lock()
 	defer db.cmtx.Unlock()
 
+	// Tombstones in the head don't apply to OOO samples. If there are any to delete, move
+	// them into blocks first, where they can be deleted like any other sample.
+	hasOOO, err := db.head.hasOOOSamples(ctx, mint, maxt, ms...)
+	if err != nil {
+		return fmt.Errorf("find out-of-order samples: %w", err)
+	}
+	if hasOOO {
+		if err := db.compactOOOHead(ctx); err != nil {
+			return fmt.Errorf("compact out-of-order samples: %w", err)
+		}
+	}
+
 	var g errgroup.Group
 
 	db.mtx.RLock()

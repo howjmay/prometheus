@@ -2152,6 +2152,8 @@ URL query parameters:
 
 Not mentioning both start and end times would clear all the data for the matched series in the database.
 
+If there are any out-of-order samples to delete which are not in a block yet, all out-of-order samples are compacted into blocks first. The request can take considerably longer in that case.
+
 Example:
 
 ```bash

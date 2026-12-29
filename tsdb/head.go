@@ -2214,8 +2214,33 @@ func (h *SelectedSeriesHead) String() string {
 	return fmt.Sprintf("selected-series head (mint: %d, maxt: %d)", h.MinTime(), h.MaxTime())
 }
 
-// Delete all samples in the range of [mint, maxt] for series that satisfy the given
-// label matchers.
+// hasOOOSamples returns whether any series that satisfies the given label matchers may have
+// out-of-order samples in the range of [mint, maxt] which are not compacted into a block yet.
+func (h *Head) hasOOOSamples(ctx context.Context, mint, maxt int64, ms ...*labels.Matcher) (bool, error) {
+	// The time range of the head only covers in-order samples, so don't limit the index to it.
+	ir, err := h.Index()
+	if err != nil {
+		return false, err
+	}
+	defer ir.Close()
+
+	p, err := PostingsForMatchers(ctx, ir, ms...)
+	if err != nil {
+		return false, fmt.Errorf("select series: %w", err)
+	}
+	for p.Next() {
+		if err := ctx.Err(); err != nil {
+			return false, fmt.Errorf("select series: %w", err)
+		}
+		if series := h.series.getByID(chunks.HeadSeriesRef(p.At())); series != nil && series.hasOOOSamples(mint, maxt) {
+			return true, nil
+		}
+	}
+	return false, p.Err()
+}
+
+// Delete all in-order samples in the range of [mint, maxt] for series that satisfy the given
+// label matchers. Out-of-order samples are not deleted, see DB.Delete.
 func (h *Head) Delete(ctx context.Context, mint, maxt int64, ms ...*labels.Matcher) error {
 	// Do not delete anything beyond the currently valid range.
 	mint, maxt = clampInterval(mint, maxt, h.MinTime(), h.MaxTime())
@@ -3499,6 +3524,22 @@ func (s *memSeries) pushHeadChunk(chk *memChunk) *memChunk {
 func (s *memSeries) setHeadChunks(head *memChunk, count uint32) {
 	s.headChunks = head
 	s.headChunkCount.Store(count)
+}
+
+// hasOOOSamples returns whether any out-of-order chunk of the series overlaps with [mint, maxt].
+func (s *memSeries) hasOOOSamples(mint, maxt int64) bool {
+	s.Lock()
+	defer s.Unlock()
+
+	if s.ooo == nil {
+		return false
+	}
+	if s.ooo.oooHeadChunk != nil && s.ooo.oooHeadChunk.OverlapsClosedInterval(mint, maxt) {
+		return true
+	}
+	return slices.ContainsFunc(s.ooo.oooMmappedChunks, func(c *mmappedChunk) bool {
+		return c.OverlapsClosedInterval(mint, maxt)
+	})
 }
 
 // truncateChunksBefore removes all chunks from the series that

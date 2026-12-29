@@ -4369,6 +4369,169 @@ func TestOOOOnlySeriesNotRestoredFromWALAfterCompaction(t *testing.T) {
 	verifySamples()
 }
 
+// TestDBDelete_OutOfOrder verifies that deleting covers OOO samples, no matter whether they are
+// in memory, m-mapped or in a block, that they stay deleted, and that nothing else is deleted.
+func TestDBDelete_OutOfOrder(t *testing.T) {
+	const minute = int64(60 * 1000)
+
+	var (
+		// Has in-order samples in [300, 550] and OOO samples in [200, 299].
+		mixed = labels.FromStrings("foo", "bar", "type", "mixed")
+		// Has OOO samples in [200, 299] only.
+		oooOnly = labels.FromStrings("foo", "bar", "type", "ooo_only")
+		// Has in-order samples in [300, 550] only.
+		inOrder = labels.FromStrings("foo", "bar", "type", "in_order")
+	)
+
+	for _, tc := range []struct {
+		name string
+		// Range to delete, in minutes.
+		mint, maxt int64
+		matcher    *labels.Matcher
+		// Whether deleting requires to compact the OOO head.
+		wantCompaction bool
+	}{
+		{
+			name:           "everything",
+			mint:           math.MinInt64 / minute,
+			maxt:           math.MaxInt64 / minute,
+			matcher:        labels.MustNewMatcher(labels.MatchEqual, "foo", "bar"),
+			wantCompaction: true,
+		},
+		{
+			name:           "only OOO samples before the in-order head",
+			mint:           220,
+			maxt:           240,
+			matcher:        labels.MustNewMatcher(labels.MatchEqual, "foo", "bar"),
+			wantCompaction: true,
+		},
+		{
+			name:           "both OOO and in-order samples",
+			mint:           285,
+			maxt:           320,
+			matcher:        labels.MustNewMatcher(labels.MatchEqual, "type", "mixed"),
+			wantCompaction: true,
+		},
+		{
+			name:           "series with only OOO samples",
+			mint:           200,
+			maxt:           550,
+			matcher:        labels.MustNewMatcher(labels.MatchEqual, "type", "ooo_only"),
+			wantCompaction: true,
+		},
+		{
+			name:    "in-order range of a series with OOO samples",
+			mint:    310,
+			maxt:    400,
+			matcher: labels.MustNewMatcher(labels.MatchEqual, "type", "mixed"),
+		},
+		{
+			name:    "series without OOO samples",
+			mint:    200,
+			maxt:    550,
+			matcher: labels.MustNewMatcher(labels.MatchEqual, "type", "in_order"),
+		},
+	} {
+		for _, state := range []struct {
+			name      string
+			oooCapMax int64
+			compacted bool
+		}{
+			{name: "OOO samples in m-map chunks", oooCapMax: 4},
+			{name: "OOO samples in memory", oooCapMax: 200},
+			{name: "OOO samples in blocks", oooCapMax: 200, compacted: true},
+		} {
+			t.Run(tc.name+"/"+state.name, func(t *testing.T) {
+				t.Parallel()
+
+				opts := DefaultOptions()
+				opts.OutOfOrderTimeWindow = 400 * minute
+				opts.OutOfOrderCapMax = state.oooCapMax
+				db := newTestDB(t, withOpts(opts))
+				db.DisableCompactions()
+
+				want := map[string][]chunks.Sample{}
+				appendRange := func(from, to int64, series ...labels.Labels) {
+					app := db.AppenderV2(t.Context())
+					for m := from; m <= to; m++ {
+						for _, l := range series {
+							_, err := app.Append(0, l, 0, m*minute, float64(m), nil, nil, storage.AOptions{})
+							require.NoError(t, err)
+							want[l.String()] = append(want[l.String()], sample{0, m * minute, float64(m), nil, nil})
+						}
+					}
+					require.NoError(t, app.Commit())
+				}
+				verify := func(when string) {
+					t.Helper()
+					for l, samples := range want {
+						if len(samples) == 0 {
+							delete(want, l)
+						}
+						slices.SortFunc(samples, func(a, b chunks.Sample) int { return cmp.Compare(a.T(), b.T()) })
+					}
+					matcher := labels.MustNewMatcher(labels.MatchEqual, "foo", "bar")
+					q, err := db.Querier(math.MinInt64, math.MaxInt64)
+					require.NoError(t, err)
+					require.Equal(t, want, query(t, q, matcher), when)
+				}
+				restart := func() {
+					dir := db.Dir()
+					require.NoError(t, db.Close())
+					db = newTestDB(t, withDir(dir), withOpts(opts))
+					db.DisableCompactions()
+				}
+
+				appendRange(300, 550, mixed, inOrder)
+				appendRange(200, 299, mixed, oooOnly)
+				if state.compacted {
+					require.NoError(t, db.CompactOOOHead(t.Context()))
+				}
+				verify("before deleting")
+
+				require.NoError(t, db.Delete(t.Context(), tc.mint*minute, tc.maxt*minute, tc.matcher))
+				for _, l := range []labels.Labels{mixed, oooOnly, inOrder} {
+					if tc.matcher.Matches(l.Get(tc.matcher.Name)) {
+						want[l.String()] = slices.DeleteFunc(want[l.String()], func(s chunks.Sample) bool {
+							return s.T() >= tc.mint*minute && s.T() <= tc.maxt*minute
+						})
+					}
+				}
+				require.Equal(t, tc.wantCompaction || state.compacted, len(db.Blocks()) > 0)
+				verify("after deleting")
+
+				restart()
+				verify("after restart")
+				require.NoError(t, db.CompactOOOHead(t.Context()))
+				verify("after OOO compaction")
+				restart()
+				verify("after OOO compaction and restart")
+
+				// The deletion must not affect samples which are added later on.
+				if tc.wantCompaction && tc.mint < 300 {
+					from, to := max(tc.mint, 200), min(tc.maxt, 299)
+					appendRange(from, to, oooOnly)
+					if !tc.matcher.Matches(oooOnly.Get(tc.matcher.Name)) {
+						// These were duplicates.
+						want[oooOnly.String()] = slices.CompactFunc(
+							slices.SortedFunc(slices.Values(want[oooOnly.String()]), func(a, b chunks.Sample) int { return cmp.Compare(a.T(), b.T()) }),
+							func(a, b chunks.Sample) bool { return a.T() == b.T() },
+						)
+					}
+					verify("after adding samples to the deleted range")
+					restart()
+					verify("after adding samples to the deleted range and restart")
+				}
+				require.NoError(t, db.Compact(t.Context()))
+				require.NoError(t, db.CompactOOOHead(t.Context()))
+				verify("after full compaction")
+				restart()
+				verify("after full compaction and restart")
+			})
+		}
+	}
+}
+
 // TestCompactSelectedSeries_LateAppendDuringCompactionSurvivesRestart
 // verifies that a sample appended after the block write starts but
 // before eviction is not lost.
