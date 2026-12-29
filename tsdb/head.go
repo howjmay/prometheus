@@ -1911,6 +1911,9 @@ func (h *Head) truncateOOO(lastWBLFile int, newMinOOOMmapRef chunks.ChunkDiskMap
 		h.WaitForPendingReadersForOOOChunksAtOrBefore(newMinOOOMmapRef)
 		h.minOOOMmapRef.Store(uint64(newMinOOOMmapRef))
 
+		if err := h.evictCompactedOOOSeries(newMinOOOMmapRef); err != nil {
+			return fmt.Errorf("evict series: %w", err)
+		}
 		if err := h.truncateSeriesAndChunkDiskMapper("truncateOOO"); err != nil {
 			return err
 		}
@@ -1935,6 +1938,51 @@ func (h *Head) truncateOOO(lastWBLFile int, newMinOOOMmapRef chunks.ChunkDiskMap
 	// No reference that the replay made is still necessary.
 	h.releaseWBLPinnedSeriesRefs()
 	return nil
+}
+
+// evictCompactedOOOSeries removes the series whose only data is in OOO m-map chunks up to
+// the given reference, which have to be in blocks already.
+//
+// GC would remove them as well, but it doesn't leave a trace in the WAL. The WAL has all
+// samples, including the OOO ones. Replaying it doesn't restore the OOO samples of a series
+// with newer in-order samples, but without any, they are taken for in-order samples.
+func (h *Head) evictCompactedOOOSeries(maxRef chunks.ChunkDiskMapperRef) error {
+	if h.wal == nil {
+		return nil
+	}
+
+	// Must be called with the series lock held.
+	shouldEvict := func(s *memSeries) bool {
+		if len(s.mmappedChunks) > 0 || s.headChunks != nil {
+			return false
+		}
+		if s.ooo == nil || s.ooo.oooHeadChunk != nil || len(s.ooo.oooMmappedChunks) == 0 {
+			return false
+		}
+		return !slices.ContainsFunc(s.ooo.oooMmappedChunks, func(c *mmappedChunk) bool {
+			return c.ref.GreaterThan(maxRef)
+		})
+	}
+
+	var refs []storage.SeriesRef
+	for i := range h.series.size {
+		h.series.locks[i].RLock()
+		for ref, s := range h.series.series[i] {
+			s.Lock()
+			if shouldEvict(s) {
+				refs = append(refs, storage.SeriesRef(ref))
+			}
+			s.Unlock()
+		}
+		h.series.locks[i].RUnlock()
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+
+	// The WAL doesn't have any newer samples of these series than the newest OOO sample.
+	_, err := h.gcSeries(refs, h.MaxOOOTime(), shouldEvict)
+	return err
 }
 
 // logWBLCompactionMarker persists minOOOMmapRef in the WBL. The OOO m-map chunks up to
@@ -2828,7 +2876,7 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 // gcSeries removes eligible series from the head index and updates head metrics,
 // postings, tombstones and WAL expiries accordingly. Series with pending commits
 // or samples after maxt are skipped. The caller's shouldEvict predicate runs under
-// the series lock and must reject series with unpersisted samples or out-of-order data.
+// the series lock and must reject series with unpersisted samples, both in-order and out-of-order.
 // Exemplars do not prevent eviction. Pending exemplars may be discarded, and
 // exemplar recovery after a restart is not guaranteed.
 //
@@ -3026,6 +3074,9 @@ func (s *stripeSeries) gcSeries(seriesRefs []storage.SeriesRef, maxt int64, shou
 		headChunkCount := series.headChunkCount.Load()
 		rmChunks += int(headChunkCount)
 		rmChunks += len(series.mmappedChunks)
+		if series.ooo != nil {
+			rmChunks += len(series.ooo.oooMmappedChunks)
+		}
 
 		// The series is gone entirely. We need to keep the series lock
 		// and make sure we have acquired the stripe locks for hash and ID of the

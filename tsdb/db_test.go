@@ -4305,6 +4305,70 @@ func TestOOOCompactedChunksNotRestoredAfterRestart(t *testing.T) {
 	verifySamples()
 }
 
+// TestOOOOnlySeriesNotRestoredFromWALAfterCompaction verifies that a series which only had OOO
+// samples doesn't get back into the head with a restart after it was compacted into blocks, but
+// that samples which were added to it after the compaction do.
+func TestOOOOnlySeriesNotRestoredFromWALAfterCompaction(t *testing.T) {
+	const minute = int64(60 * 1000)
+
+	opts := DefaultOptions()
+	opts.OutOfOrderTimeWindow = 400 * minute
+	inOrder := labels.FromStrings("foo", "bar", "type", "in_order")
+	oooOnly := labels.FromStrings("foo", "bar", "type", "ooo_only")
+
+	db := newTestDB(t, withOpts(opts))
+	db.DisableCompactions()
+	want := map[string][]chunks.Sample{}
+	appendRange := func(l labels.Labels, from, to int64) {
+		app := db.AppenderV2(t.Context())
+		for m := from; m <= to; m++ {
+			_, err := app.Append(0, l, 0, m*minute, float64(m), nil, nil, storage.AOptions{})
+			require.NoError(t, err)
+			want[l.String()] = append(want[l.String()], sample{0, m * minute, float64(m), nil, nil})
+		}
+		require.NoError(t, app.Commit())
+	}
+	verifySamples := func() {
+		t.Helper()
+		q, err := db.Querier(math.MinInt64, math.MaxInt64)
+		require.NoError(t, err)
+		require.Equal(t, want, query(t, q, labels.MustNewMatcher(labels.MatchEqual, "foo", "bar")))
+	}
+	restart := func() {
+		dir := db.Dir()
+		require.NoError(t, db.Close())
+		db = newTestDB(t, withDir(dir), withOpts(opts))
+		db.DisableCompactions()
+	}
+
+	appendRange(inOrder, 300, 550)
+	chunksBefore := prom_testutil.ToFloat64(db.head.metrics.chunks)
+	appendRange(oooOnly, 200, 250)
+	require.EqualValues(t, 2, db.head.NumSeries())
+	require.NoError(t, db.CompactOOOHead(t.Context()))
+	require.EqualValues(t, 1, db.head.NumSeries())
+	require.Equal(t, chunksBefore, prom_testutil.ToFloat64(db.head.metrics.chunks))
+	verifySamples()
+
+	restart()
+	require.EqualValues(t, 1, db.head.NumSeries(), "compacted series must not be restored")
+	verifySamples()
+
+	// Adding samples creates the series again, right after its former self was removed.
+	appendRange(oooOnly, 251, 260)
+	require.NoError(t, db.CompactOOOHead(t.Context()))
+	appendRange(oooOnly, 261, 270)
+	require.EqualValues(t, 2, db.head.NumSeries())
+	verifySamples()
+	restart()
+	require.EqualValues(t, 2, db.head.NumSeries())
+	verifySamples()
+	require.NoError(t, db.Compact(t.Context()))
+	verifySamples()
+	restart()
+	verifySamples()
+}
+
 // TestCompactSelectedSeries_LateAppendDuringCompactionSurvivesRestart
 // verifies that a sample appended after the block write starts but
 // before eviction is not lost.
